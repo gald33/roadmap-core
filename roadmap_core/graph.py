@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import re
+from collections.abc import Iterable
 from typing import Any
 
 STATUSES = ("ready", "deferred", "blocked", "claimed", "verifying", "done")
@@ -207,19 +208,35 @@ def relations_for(key: str, by_key: dict[str, dict[str, Any]]) -> list[dict[str,
     Self-edges are dropped rather than reported: an item related to itself is a
     typo, ``validate_graph`` says so, and echoing it into every surface would
     make the typo look like content.
+
+    Reads the whole graph. For more than one item use ``relations_index``.
     """
-    merged: dict[str, str] = {}
-    for other_key in sorted(by_key):
-        if other_key == key:
-            continue
-        for rel in normalize_relations(by_key[other_key]):
-            if rel["key"] == key:
-                merged.setdefault(other_key, rel["note"])
+    return relations_index(by_key).get(key, [])
+
+
+def relations_index(
+    by_key: dict[str, dict[str, Any]]
+) -> dict[str, list[dict[str, str]]]:
+    """``relations_for`` for every key at once, in one pass over the graph.
+
+    A key with no relations is absent. A target that names no item is present,
+    as it is when ``relations_for`` is asked about it.
+    """
+    inbound: dict[str, dict[str, str]] = {}
+    own: dict[str, list[dict[str, str]]] = {}
+    for key, item in by_key.items():
+        own[key] = [rel for rel in normalize_relations(item) if rel["key"] != key]
+        for rel in own[key]:
+            inbound.setdefault(rel["key"], {})[key] = rel["note"]
     # Own edges last so they overwrite the inbound note on a doubly-declared pair.
-    for rel in normalize_relations(by_key.get(key, {})):
-        if rel["key"] != key:
+    for key, rels in own.items():
+        for rel in rels:
+            merged = inbound.setdefault(key, {})
             merged[rel["key"]] = rel["note"] or merged.get(rel["key"], "")
-    return [{"key": k, "note": merged[k]} for k in sorted(merged)]
+    return {
+        key: [{"key": k, "note": merged[k]} for k in sorted(merged)]
+        for key, merged in inbound.items()
+    }
 
 
 def relation_pairs(by_key: dict[str, dict[str, Any]]) -> list[tuple[str, str]]:
@@ -336,27 +353,50 @@ def artifact_contention(
 
     Returns one row per colliding item, with the tokens it shares, so the caller
     can say *what* will conflict and not merely that something will.
+
+    Reads the whole graph. For more than one item use ``contention_index``.
     """
-    mine = set(normalize_artifacts(by_key.get(key, {})))
-    if not mine:
-        return []
-    out: list[dict[str, Any]] = []
-    for other_key in sorted(by_key):
-        other = by_key[other_key]
-        if other_key == key or not other.get("claimed_by"):
+    return contention_index(by_key, [key]).get(key, [])
+
+
+def contention_index(
+    by_key: dict[str, dict[str, Any]], keys: Iterable[str] | None = None
+) -> dict[str, list[dict[str, Any]]]:
+    """``artifact_contention`` for many keys (default: all), finding the live
+    claims once. A key with no contention is absent."""
+    holders: dict[str, set[str]] = {}  # artifact token -> keys claiming it now
+    for other_key, other in by_key.items():
+        if not other.get("claimed_by") or other.get("status") == "done":
             continue
-        if other.get("status") == "done":
-            continue
-        shared = sorted(mine & set(normalize_artifacts(other)))
+        for token in normalize_artifacts(other):
+            holders.setdefault(token, set()).add(other_key)
+    out: dict[str, list[dict[str, Any]]] = {}
+    for key in by_key if keys is None else keys:
+        shared: dict[str, set[str]] = {}
+        for token in set(normalize_artifacts(by_key.get(key, {}))):
+            for other_key in holders.get(token, ()):
+                if other_key != key:
+                    shared.setdefault(other_key, set()).add(token)
         if shared:
-            out.append(
+            out[key] = [
                 {
                     "key": other_key,
-                    "claimed_by": other.get("claimed_by"),
-                    "artifacts": shared,
+                    "claimed_by": by_key[other_key].get("claimed_by"),
+                    "artifacts": sorted(shared[other_key]),
                 }
-            )
+                for other_key in sorted(shared)
+            ]
     return out
+
+
+def blocks_index(by_key: dict[str, dict[str, Any]]) -> dict[str, list[str]]:
+    """What each key blocks: ``blocked_on`` read backwards, in one pass. A key
+    that blocks nothing is absent."""
+    out: dict[str, set[str]] = {}
+    for key, item in by_key.items():
+        for dep in item.get("blocked_on") or []:
+            out.setdefault(dep, set()).add(key)
+    return {dep: sorted(keys) for dep, keys in out.items()}
 
 
 def _parse_moment(value: Any) -> _dt.datetime | None:
@@ -725,6 +765,9 @@ def render_markdown(by_key: dict[str, dict[str, Any]]) -> str:
         derived[key] = row
 
     problems = validate_graph(by_key)
+    relations = relations_index(by_key)
+    contention = contention_index(by_key)
+    blockers = blocks_index(by_key)
     lines: list[str] = []
     add = lines.append
 
@@ -790,13 +833,13 @@ def render_markdown(by_key: dict[str, dict[str, Any]]) -> str:
             # below. A relation nobody reads before claiming is the state this
             # edge replaced — it was already written down, in prose, in exactly
             # the place a session picking up work does not look.
-            for rel in relations_for(item["key"], by_key):
+            for rel in relations.get(item["key"], []):
                 note = f" — {rel['note']}" if rel["note"] else ""
                 add(f"  - ↔ related: **`{rel['key']}`**{note}")
             # A merge warning, not a reason it is unlisted. The item stays in
             # the queue: this is an ordering cost, and pulling it would
             # serialize work that runs in parallel perfectly well.
-            for clash in artifact_contention(item["key"], by_key):
+            for clash in contention.get(item["key"], []):
                 tokens = ", ".join(f"`{t}`" for t in clash["artifacts"])
                 add(
                     f"  - ⚠ merge contention with **`{clash['key']}`** "
@@ -933,14 +976,12 @@ def render_markdown(by_key: dict[str, dict[str, Any]]) -> str:
             add(f"- **blocked on:** {', '.join(f'`{d}`' for d in item['blocked_on'])}")
         if (item.get("defer_reason") or "").strip():
             add(f"- **deferred:** {' '.join(item['defer_reason'].split())}")
-        blocks = sorted(
-            k for k, other in by_key.items() if key in (other.get("blocked_on") or [])
-        )
+        blocks = blockers.get(key, [])
         if blocks:
             add(f"- **blocks:** {', '.join(f'`{b}`' for b in blocks)}")
         # Both directions, so an item never has to be read alongside the one
         # that happened to declare the edge to know it is not independent.
-        related = relations_for(key, by_key)
+        related = relations.get(key, [])
         if related:
             add("- **related to** (not a dependency — both are startable):")
             for rel in related:

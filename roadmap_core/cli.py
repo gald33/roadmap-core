@@ -1991,18 +1991,20 @@ def cmd_ready(args: argparse.Namespace) -> int:
     # "the first one" means one thing whichever surface a session read it from.
     # Blank column for an unjudged item, so a stated priority is visible at a
     # glance and absence never reads as a grade.
+    relations = graph.relations_index(by_key)
+    contention = graph.contention_index(by_key)
     for item in ready:
         print(f"{graph.priority_of(item) or '':<6} {item['key']:<38} {item['title']}")
         # The reason this edge exists. A relation printed only by `show` would
         # be read after the claim, and the ten pairs this replaced were all
         # already written down somewhere a claiming session did not look.
-        for rel in graph.relations_for(item["key"], by_key):
+        for rel in relations.get(item["key"], []):
             note = f" — {rel['note']}" if rel["note"] else ""
             print(f"{'':<6} ↔ related: {rel['key']}{note}")
         # Printed against the item, not as a footer, so it is read by whoever
         # is looking at that line. Still offered — this is a merge cost, not a
         # reason the item is unstartable.
-        for clash in graph.artifact_contention(item["key"], by_key):
+        for clash in contention.get(item["key"], []):
             print(
                 f"{'':<6} ⚠ merge contention on {', '.join(clash['artifacts'])} "
                 f"with {clash['key']} [{clash['claimed_by']}]"

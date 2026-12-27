@@ -680,19 +680,29 @@ def _valid_key(key: str) -> str:
     return key
 
 
-def _decorate(item: dict[str, Any], by_key: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    """One item plus what only the whole graph can say about it — the shape the
+def _decorate(items: list[dict[str, Any]],
+              by_key: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """Each item plus what only the whole graph can say about it — the shape the
     served API has always returned, so ``list --source db`` reads it unchanged:
     the status *derived*, the unmet dependencies, what it blocks, its relations
-    from both sides and its artifact contention."""
-    row = dict(item)
-    row["status"] = graph.derive_status(item, by_key)
-    row["unmet_deps"] = graph.unmet_deps(item, by_key)
-    row["blocks"] = sorted(k for k, other in by_key.items()
-                           if item["key"] in (other.get("blocked_on") or []))
-    row["related_to_merged"] = graph.relations_for(item["key"], by_key)
-    row["artifact_contention"] = graph.artifact_contention(item["key"], by_key)
-    return row
+    from both sides and its artifact contention.
+
+    The graph is indexed once for all of them. Asking it once per item made a
+    list read quadratic: 60 s for 1,923 items."""
+    blocks = graph.blocks_index(by_key)
+    relations = graph.relations_index(by_key)
+    contention = graph.contention_index(by_key, [item["key"] for item in items])
+    rows = []
+    for item in items:
+        key = item["key"]
+        row = dict(item)
+        row["status"] = graph.derive_status(item, by_key)
+        row["unmet_deps"] = graph.unmet_deps(item, by_key)
+        row["blocks"] = blocks.get(key, [])
+        row["related_to_merged"] = relations.get(key, [])
+        row["artifact_contention"] = contention.get(key, [])
+        rows.append(row)
+    return rows
 
 
 def _record(req: _Request, key: str, op: str, before: dict[str, Any] | None,
@@ -714,14 +724,14 @@ def _item_or_404(req: _Request) -> dict[str, Any]:
 
 def _list_items(req: _Request) -> tuple[int, Any]:
     by_key = req.store.items()
-    return 200, {"items": [_decorate(by_key[k], by_key) for k in sorted(by_key)],
+    return 200, {"items": _decorate([by_key[k] for k in sorted(by_key)], by_key),
                  "problems": graph.validate_graph(by_key)}
 
 
 def _ready(req: _Request) -> tuple[int, Any]:
     by_key = req.store.items()
     ready = graph.ready_items(by_key)
-    return 200, {"items": [_decorate(i, by_key) for i in ready], "total_ready": len(ready),
+    return 200, {"items": _decorate(ready, by_key), "total_ready": len(ready),
                  "problems": graph.validate_graph(by_key),
                  "stale_claims": graph.stale_claims(by_key)}
 

@@ -268,7 +268,17 @@ TOOLS: list[dict[str, Any]] = [
 # --- reads --------------------------------------------------------------------
 
 
-def _summary(item: dict[str, Any], by_key: dict[str, dict[str, Any]]) -> dict[str, Any]:
+def _summaries(items: list[dict[str, Any]],
+               by_key: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """Items as queue lines, the graph indexed once for all of them."""
+    relations = graph.relations_index(by_key)
+    contention = graph.contention_index(by_key, [item["key"] for item in items])
+    return [_summary(item, by_key, relations, contention) for item in items]
+
+
+def _summary(item: dict[str, Any], by_key: dict[str, dict[str, Any]],
+             relations: dict[str, list[dict[str, str]]],
+             contention: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
     """One item as a queue line: what decides whether to start it, and nothing else."""
     view: dict[str, Any] = {
         "key": item["key"],
@@ -289,18 +299,18 @@ def _summary(item: dict[str, Any], by_key: dict[str, dict[str, Any]]) -> dict[st
             view["claim_stale"] = age >= graph.STALE_CLAIM_DAYS
     if unmet := graph.unmet_deps(item, by_key):
         view["unmet_deps"] = unmet
-    if related := graph.relations_for(item["key"], by_key):
+    if related := relations.get(item["key"]):
         view["related"] = related
     # A merge cost, not a blocker — said against the item so it is read by
     # whoever is looking at that line, exactly as `cmd_ready` prints it.
-    if contention := graph.artifact_contention(item["key"], by_key):
-        view["artifact_contention"] = contention
+    if clashes := contention.get(item["key"]):
+        view["artifact_contention"] = clashes
     return view
 
 
 def tool_ready(source: str | None = None) -> dict[str, Any]:
     by_key = load(_read_source(source))
-    items = [_summary(item, by_key) for item in graph.ready_items(by_key)]
+    items = _summaries(graph.ready_items(by_key), by_key)
     result: dict[str, Any] = {"source": _read_source(source), "ready": items}
     if not items:
         result["note"] = "nothing ready — everything is claimed, blocked, deferred, or done"
@@ -323,13 +333,14 @@ def tool_list(source: str | None = None, status: str | None = None) -> dict[str,
     by_key = load(_read_source(source))
     wanted = (status,) if status else graph.STATUSES
     grouped: dict[str, list[dict[str, Any]]] = {}
+    lines = {line["key"]: line for line in _summaries(list(by_key.values()), by_key)}
     for name in wanted:
         group = sorted(
             (i for i in by_key.values() if graph.derive_status(i, by_key) == name),
             key=graph.queue_sort_key,
         )
         if group:
-            grouped[name] = [_summary(item, by_key) for item in group]
+            grouped[name] = [lines[item["key"]] for item in group]
     return {"source": _read_source(source), "total": len(by_key), "by_status": grouped}
 
 
@@ -338,7 +349,7 @@ def tool_show(key: str, source: str | None = None) -> dict[str, Any]:
     item = by_key.get(key)
     if item is None:
         raise LookupError(f"no such item: {key}")
-    view = _summary(item, by_key)
+    view = _summaries([item], by_key)[0]
     view["source"] = _read_source(source)
     view["blocked_on"] = [
         {"key": dep,
